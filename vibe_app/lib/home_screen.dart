@@ -1,12 +1,16 @@
-import 'dart:typed_data';
 import 'dart:convert';
-import 'package:http/http.dart' as http;
+import 'dart:typed_data';
+
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:http/http.dart' as http;
 import 'package:image_picker/image_picker.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+
+import 'loading_screen.dart';
+import 'results_screen.dart';
 
 class HomeScreen extends StatefulWidget {
   const HomeScreen({super.key});
@@ -72,9 +76,6 @@ class _HomeScreenState extends State<HomeScreen> {
       return status.isGranted;
     }
 
-    // For gallery:
-    // On recent Android versions, system photo picker may not require permission.
-    // Still request Photos/Storage as a best effort.
     final photos = await Permission.photos.request();
     if (photos.isGranted) return true;
 
@@ -127,7 +128,9 @@ class _HomeScreenState extends State<HomeScreen> {
       if (!permOk) {
         if (!mounted) return;
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text("Permission denied. Please allow access in settings.")),
+          const SnackBar(
+            content: Text("Permission denied. Please allow access in settings."),
+          ),
         );
         return;
       }
@@ -150,6 +153,85 @@ class _HomeScreenState extends State<HomeScreen> {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text("Image picker error: $e")),
+      );
+    }
+  }
+
+  Uri _backendUrl() {
+    return kIsWeb
+        ? Uri.parse("http://localhost:8000/recommend")
+        : Uri.parse("http://10.0.2.2:8000/recommend");
+  }
+
+  // Unified backend call: supports either image OR text
+  Future<Map<String, dynamic>> _callBackend({Uint8List? imageBytes, String? text}) async {
+    final response = await http.post(
+      _backendUrl(),
+      headers: {"Content-Type": "application/json"},
+      body: jsonEncode({
+        "image_base64": imageBytes != null ? base64Encode(imageBytes) : null,
+        "text": text,
+      }),
+    );
+
+    if (response.statusCode != 200) {
+      throw Exception("Backend error ${response.statusCode}: ${response.body}");
+    }
+
+    final data = jsonDecode(response.body);
+    if (data is! Map<String, dynamic>) {
+      throw Exception("Unexpected backend response format");
+    }
+    return data;
+  }
+
+  void _navigateToResultsFromData(Map<String, dynamic> data) {
+    final vibe = (data["vibe"] is Map)
+        ? Map<String, dynamic>.from(data["vibe"])
+        : <String, dynamic>{};
+
+    final topMatches = (data["top_matches"] as List?) ?? const [];
+    final igPicks = (data["ig_picks"] as List?) ?? const [];
+
+    final notes = (data["notes"] is Map)
+        ? Map<String, dynamic>.from(data["notes"])
+        : null;
+
+    Navigator.pushReplacement(
+      context,
+      MaterialPageRoute(
+        builder: (_) => ResultsScreen(
+          vibe: vibe,
+          topMatches: topMatches,
+          igPicks: igPicks,
+          notes: notes,
+        ),
+      ),
+    );
+  }
+
+  Future<void> _startLoadingAndFetch({Uint8List? imageBytes, String? text}) async {
+    if (!mounted) return;
+
+    Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) => const LoadingScreen(statusText: "Matching your vibe..."),
+      ),
+    );
+
+    try {
+      final data = await _callBackend(imageBytes: imageBytes, text: text);
+      if (!mounted) return;
+      _navigateToResultsFromData(data);
+    } catch (e) {
+      if (!mounted) return;
+
+      // Close loading screen
+      Navigator.pop(context);
+
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text("Request failed: $e")),
       );
     }
   }
@@ -201,28 +283,10 @@ class _HomeScreenState extends State<HomeScreen> {
                         onPressed: () async {
                           Navigator.pop(context);
 
-                          if (_selectedBytes == null) return;
+                          final img = _selectedBytes;
+                          if (img == null) return;
 
-                          final base64Image = base64Encode(_selectedBytes!);
-
-                          final url = Uri.parse("http://10.0.2.2:8000/recommend");
-
-                          final response = await http.post(
-                            url,
-                            headers: {"Content-Type": "application/json"},
-                            body: jsonEncode({
-                              "image_base64": base64Image,
-                              "text": null,
-                            }),
-                          );
-
-                          print("Response: ${response.body}");
-
-                          if (!mounted) return;
-
-                          ScaffoldMessenger.of(context).showSnackBar(
-                            SnackBar(content: Text("Backend responded: ${response.statusCode}")),
-                          );
+                          await _startLoadingAndFetch(imageBytes: img);
                         },
                         child: const Text("Use this photo"),
                       ),
@@ -235,6 +299,72 @@ class _HomeScreenState extends State<HomeScreen> {
         );
       },
     );
+  }
+
+  Future<void> _onDescribeVibeTap() async {
+    final controller = TextEditingController();
+
+    final text = await showModalBottomSheet<String>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: const Color(0xFFF7EBDC),
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+      ),
+      builder: (ctx) {
+        return SafeArea(
+          child: Padding(
+            padding: EdgeInsets.only(
+              left: 16,
+              right: 16,
+              top: 16,
+              bottom: 16 + MediaQuery.of(ctx).viewInsets.bottom,
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const Text(
+                  "Describe your vibe",
+                  style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800),
+                ),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: controller,
+                  maxLines: 4,
+                  textInputAction: TextInputAction.done,
+                  decoration: const InputDecoration(
+                    hintText: "Example: rainy night, neon city, dreamy but energetic",
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+                const SizedBox(height: 12),
+                Row(
+                  children: [
+                    Expanded(
+                      child: OutlinedButton(
+                        onPressed: () => Navigator.pop(ctx, null),
+                        child: const Text("Cancel"),
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: ElevatedButton(
+                        onPressed: () => Navigator.pop(ctx, controller.text.trim()),
+                        child: const Text("Generate"),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+
+    if (text == null || text.isEmpty) return;
+
+    await _startLoadingAndFetch(text: text);
   }
 
   @override
@@ -273,7 +403,6 @@ class _HomeScreenState extends State<HomeScreen> {
                     ),
                   ),
                   const SizedBox(height: 34),
-
                   _BigActionButton(
                     label: "Upload a Photo",
                     icon: CupertinoIcons.camera,
@@ -281,33 +410,17 @@ class _HomeScreenState extends State<HomeScreen> {
                     catAssetPath: "assets/images/seated_cat.png",
                     onTap: _onUploadPhotoTap,
                   ),
-
                   const SizedBox(height: 22),
                   const _OrDivider(),
                   const SizedBox(height: 22),
-
                   _BigActionButton(
                     label: "Describe your vibe",
                     icon: CupertinoIcons.chat_bubble_text_fill,
                     background: HomeScreen.btn,
                     catAssetPath: "assets/images/seated_cat.png",
-                    onTap: () {
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        const SnackBar(content: Text("Text flow: coming soon")),
-                      );
-                    },
+                    onTap: _onDescribeVibeTap,
                   ),
-
                   const SizedBox(height: 18),
-                  if (_selectedBytes != null)
-                    const Text(
-                      "Last selected photo is saved in memory ✅",
-                      style: TextStyle(
-                        fontSize: 12,
-                        fontWeight: FontWeight.w700,
-                        color: HomeScreen.sub,
-                      ),
-                    ),
                 ],
               ),
             ),
@@ -356,7 +469,6 @@ class _BigActionButton extends StatelessWidget {
                   children: [
                     Icon(icon, size: iconSize, color: Colors.white),
                     const SizedBox(width: 14),
-
                     Expanded(
                       child: Text(
                         label,
@@ -370,9 +482,7 @@ class _BigActionButton extends StatelessWidget {
                         ),
                       ),
                     ),
-
                     const SizedBox(width: 10),
-
                     if (!isTight)
                       Image.asset(
                         catAssetPath,
@@ -400,9 +510,7 @@ class _OrDivider extends StatelessWidget {
   Widget build(BuildContext context) {
     return Row(
       children: const [
-        Expanded(
-          child: Divider(thickness: 1, color: Color(0xFFE6CBB7)),
-        ),
+        Expanded(child: Divider(thickness: 1, color: Color(0xFFE6CBB7))),
         SizedBox(width: 12),
         Text(
           "OR",
@@ -414,9 +522,7 @@ class _OrDivider extends StatelessWidget {
           ),
         ),
         SizedBox(width: 12),
-        Expanded(
-          child: Divider(thickness: 1, color: Color(0xFFE6CBB7)),
-        ),
+        Expanded(child: Divider(thickness: 1, color: Color(0xFFE6CBB7))),
       ],
     );
   }
